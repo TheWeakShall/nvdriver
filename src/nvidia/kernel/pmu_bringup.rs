@@ -174,6 +174,9 @@ const NOTE_SERVICE: u32 = 0x504d_0005;
 /// Image bytes 90c, 916, 6d59, 998, 92b, 934, 90e, 4de2, c98, d78 in bits 0
 /// to 9 and GPU+1e18 in bits 31:16.
 const NOTE_GPU_BYTES: u32 = 0x504d_0006;
+/// GV100 CE PCE2LCE at runtime bring-up: 1 = prebond map undone (NVLink not ready),
+/// `0xdead_xxxx` = CE reset not released (`xxxx` = status).
+const NOTE_CE_PCE2LCE: u32 = 0x5343_0003;
 /// OBJLSFM+198 as level 5 computes it.
 const NOTE_LSFM_MASK: u32 = 0x504d_0007;
 /// Boot vector and OS word of the PMU image, OS word of the SEC2 image.
@@ -3190,11 +3193,26 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Hold the CEs in reset if the map changes: a GPU handed over
                                     // warm from stock nvidia.ko has PCE 8 unassigned, and it only
                                     // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    let _ = nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
+                                    if let Err(st) = nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
                                         io.registers,
                                         topo,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
+                                    ) {
+                                        // CEs did not come out of reset: the scrubber self-test
+                                        // then fails and falls back to PRAMIN (f817744).
+                                        io.parts.notes.note(NOTE_CE_PCE2LCE, 0xdead_0000 | st.0);
+                                    }
+                                } else {
+                                    // NVLink did not come up: drop a map that adapter_start
+                                    // prebonded for it, back to the identity default (#134).
+                                    match nv_rs_core::gpu::nvlink_gv100::undo_prebond_gv100_ce_pce2lce(
+                                        io.registers,
+                                        |us| unsafe { nv_rs_os_busy_us(us) },
+                                    ) {
+                                        Ok(true) => io.parts.notes.note(NOTE_CE_PCE2LCE, 1),
+                                        Ok(false) => {}
+                                        Err(st) => io.parts.notes.note(NOTE_CE_PCE2LCE, 0xdead_0000 | st.0),
+                                    }
                                 }
                                 // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
                                 // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
