@@ -370,7 +370,21 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  if(offset==0x9a050c){*value=0x111;return 0;}
  if(offset>=0xa10000&&offset<=0xa38000&&!((offset-0xa10000)&0x7fff)){*value=0;return 0;}
  if(offset==0x20400){*value=30<<8;return 0;}
- return -ERANGE;
+ /* V100 framebuffer and L2 geometry, matching the RM API fixture. */
+ switch (offset) {
+ case 0x22438: *value = 8; return 0;
+ case 0x2243c:
+ case 0x12006c: *value = 16; return 0;
+ case 0x21d38:
+ case 0x21c14:
+ case 0x21c00: *value = 0; return 0;
+ case 0x17e480: *value = 4U << 28; return 0;
+ case 0x14058c:
+ case 0x17e58c: *value = (4U << 16) | 96; return 0;
+ case 0x9a0590: *value = 7; return 0;
+ case 0x10f590: *value = 0xbadf0000; return 0;
+ default: return -ERANGE;
+ }
 }
 /* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
  * mapped in one scatterlist, as the original does (nv_dma_map_scatterlist), so behind a translating IOMMU its pages
