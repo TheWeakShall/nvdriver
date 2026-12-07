@@ -684,6 +684,10 @@ int main(int argc, char **argv) {
     CHECK(cuDeviceGetAttribute(&cc_major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev));
     CHECK(cuDeviceGetAttribute(&cc_minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev));
     const int wmma_skipped = cc_major < 7; /* WMMA (section 1o) needs sm_70 tensor cores */
+    int coop_supported = 0;                /* cooperative launch (section 1n) needs sm_60+ */
+    for (size_t i = 0; i < nattrs; i++)
+        if (attrs[i].attr == 95 /* CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];
+    const int coop_skipped = !coop_supported;
     char *ptx_shmem_atomic = ptx_for_device(PTX_SHMEM_ATOMIC, cc_major, cc_minor);
     char *ptx_fp64_3d_dynshmem = ptx_for_device(PTX_FP64_3D_DYNSHMEM, cc_major, cc_minor);
     char *ptx_global_and_tex = ptx_for_device(PTX_GLOBAL_AND_TEX, cc_major, cc_minor);
@@ -961,21 +965,25 @@ int main(int argc, char **argv) {
     CHECK(cuGraphDestroy(graph));
     CHECK(cuMemFree(d_graph));
 
-    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel) */
-    CUdeviceptr d_coop = 0;
-    CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
-    uint32_t coop_seed = 0x66666666u;
-    void *coop_p[] = { &d_coop, &n64, &coop_seed };
-    CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
-    CHECK(cuStreamSynchronize(stream));
-    uint32_t coop_out[64] = {0};
-    CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel).
+     * Skipped where CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH is 0 (pre-Pascal);
+     * reported as "coop_skipped":true. */
     uint32_t coop_digest = 2166136261u;
-    for (int i = 0; i < 64; i++) {
-        coop_digest ^= coop_out[i];
-        coop_digest *= 16777619u;
+    if (!coop_skipped) {
+        CUdeviceptr d_coop = 0;
+        CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
+        uint32_t coop_seed = 0x66666666u;
+        void *coop_p[] = { &d_coop, &n64, &coop_seed };
+        CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
+        CHECK(cuStreamSynchronize(stream));
+        uint32_t coop_out[64] = {0};
+        CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+        for (int i = 0; i < 64; i++) {
+            coop_digest ^= coop_out[i];
+            coop_digest *= 16777619u;
+        }
+        CHECK(cuMemFree(d_coop));
     }
-    CHECK(cuMemFree(d_coop));
 
     /* 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly).
      * Skipped below sm_70 (no tensor cores); reported as "wmma_shfl_skipped":true. */
@@ -2147,6 +2155,8 @@ int main(int argc, char **argv) {
            concurrent_managed,
            concurrent_managed ? "false" : "true",
            ipc_unsupported ? "true" : "false");
+    if (coop_skipped)
+        printf("\"coop_skipped\":true,");
     if (wmma_skipped)
         printf("\"wmma_shfl_skipped\":true,");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",

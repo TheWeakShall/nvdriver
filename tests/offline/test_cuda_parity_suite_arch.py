@@ -108,6 +108,10 @@ class CudaParitySuiteArchTests(unittest.TestCase):
         self.assertIn('"--gpu-architecture=compute_%d%d", cc_major, cc_minor', text)
         # The skip marker is printed only when skipped, so sm_70+ JSON keeps its key set.
         self.assertIn('if (wmma_skipped)\n        printf("\\"wmma_shfl_skipped\\":true,");', text)
+        # Cooperative launch (section 1n) is gated on the device attribute, not on cc.
+        self.assertIn("CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];", text)
+        self.assertIn("if (!coop_skipped) {", text)
+        self.assertIn('if (coop_skipped)\n        printf("\\"coop_skipped\\":true,");', text)
 
 
 if __name__ == "__main__":
