@@ -9278,6 +9278,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
             | channel::CLASS_NVDEC
+            | channel::CLASS_NVENC_PASCAL
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
             | event::CLASS_KERNEL_CALLBACK
@@ -11259,7 +11260,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if !ready {
                         return status::NOT_SUPPORTED;
                     }
-                    return kernel_ce::gp107_four_copy_engine_list(params);
+                    let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
+                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),
