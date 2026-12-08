@@ -3109,9 +3109,11 @@ impl GpuFacts {
     pub fn is_pascal(&self) -> bool {
         self.arch()[0] == 0x130
     }
+    /// Every GP107 board seen so far (P2000 Mobile 0x1cba, 1050 Ti 0x1c82, P620 0x1cb6,
+    /// GTX 1050 0x1c81) exposes CE0..CE3 after KernelCE StateLoad, so match the chip rather
+    /// than a device-ID list that misses boards and crashes libcuda.
     fn has_gp107_four_copy_engines(&self) -> bool {
-        matches!(self.pci_device_id, 0x1cba_10de | 0x1c82_10de | 0x1cb6_10de)
-            && matches!(self.arch(), [0x130, 7, _])
+        matches!(self.arch(), [0x130, 7, _])
     }
     fn gp107_copy_report_ready(&self) -> bool {
         self.display_fuse.is_some() && self.ce != CeState::NotLoaded
