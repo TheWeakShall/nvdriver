@@ -26,8 +26,10 @@ pub fn serialize_group(
         return Err(bit.status);
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
-    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 42)?;
-    if header.len() != 6 || stride != 42 {
+    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 34)?;
+    // 42-byte records (P2000/P620 boards) and 34-byte records (EVGA GTX 1050 0x1c81); the
+    // short form has no bytes 0x22/0x26, which read as zero.
+    if header.len() != 6 || !matches!(stride, 34 | 42) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let zero = core::hint::black_box(0);
@@ -72,8 +74,8 @@ pub fn serialize_group(
         row[0xc] = record[0x1a];
         row[0xd] = record[0x1b];
         row[0x39] = record[5];
-        row[0x3a] = record[0x22];
-        row[0x3e] = record[0x26];
+        row[0x3a] = record.get(0x22).copied().unwrap_or(0);
+        row[0x3e] = record.get(0x26).copied().unwrap_or(0);
         mask |= 1 << index;
     }
     if mask == 0 {
