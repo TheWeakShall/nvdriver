@@ -247,6 +247,7 @@ struct TsgSlot {
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct ChannelSlot {
+    retiring: bool,
     handle: u64,
     tsg_handle: u64,
     num_gp_fifo_entries: u32,
@@ -1090,6 +1091,7 @@ impl UvmInterfaceRegistry {
         for slot in self.channels.iter_mut() {
             if slot.is_none() {
                 *slot = Some(ChannelSlot {
+                    retiring: false,
                     handle,
                     tsg_handle: tsg,
                     num_gp_fifo_entries: params.num_gp_fifo_entries,
@@ -1479,6 +1481,16 @@ impl UvmInterfaceRegistry {
                 }
             }
         }
+    }
+
+    /// Physical address and system-memory aperture registered for this UVM VA space.
+    pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        Some((slot.page_dir_phys?, !slot.page_dir_vidmem))
     }
 
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
@@ -1972,6 +1984,18 @@ impl UvmInterfaceRegistry {
             .find_map(|d| self.next_channel_in_device(d.handle))
     }
 
+    /// Stop including this slot in new runlists while its previous image retires.
+    pub fn channel_retiring(&mut self, handle: u64) {
+        if let Some(channel) = self
+            .channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == handle)
+        {
+            channel.retiring = true;
+        }
+    }
+
     /// Collects all hardware-bound channels on `(gpu_id, runlist)` into `out`.
     pub fn collect_runlist_channels(
         &self,
@@ -1994,7 +2018,8 @@ impl UvmInterfaceRegistry {
     ) -> usize {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
-            if c.handle != exclude_channel
+            if !c.retiring
+                && c.handle != exclude_channel
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_runlist == runlist
@@ -3410,6 +3435,10 @@ mod tests {
         assert_eq!(n_all, 2);
         let n_excl = reg.collect_runlist_channels_excluding(1, 2, ch1, &mut scratch);
         assert_eq!(n_excl, 1);
+        assert_eq!(scratch[0].1, chid2);
+        assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
+        reg.channel_retiring(ch1);
+        assert_eq!(reg.collect_runlist_channels(1, 2, &mut scratch), 1);
         assert_eq!(scratch[0].1, chid2);
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
 
