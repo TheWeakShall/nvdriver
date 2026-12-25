@@ -1840,7 +1840,8 @@ pub struct LiveEngine {
     /// `CaptureRefused` pre-clear (or in-flight GR reset) so the preempt-timeout path
     /// applies the same shared-GR0 capture veto as `rc_clear_engine_faults`.
     pub(crate) rc_shared_gr_capture_vetoed: bool,
-    /// The SMs were halted for a GR0 reset that the runtime thread still owned when RC returned
+    /// The SMs were halted for a GR0 reset that the runtime thread still owned when RC returned, or
+    /// the writes that end the halt failed
     /// ([`Self::gv100_release_handed_off_halt`]).
     gr0_halt_handed_off: bool,
 }
@@ -7412,12 +7413,18 @@ impl LiveEngine {
         (Some(control), halted == status::OK && unloaded == status::OK)
     }
 
-    /// Lets the SMs run again when no reset followed [`Self::gv100_halt_gr0`].
-    fn gv100_resume_sms(&mut self, control: Option<u32>) {
+    /// Lets the SMs run again when no reset followed [`Self::gv100_halt_gr0`]. Returns whether the writes
+    /// went out; if not, [`Self::gv100_release_handed_off_halt`] tries again before runlist 0 is scheduled.
+    fn gv100_resume_sms(&mut self, control: Option<u32>) -> bool {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
-        for word in control.into_iter().flat_map(halt::resume_words) {
-            self.wr32(u64::from(halt::SMS_DBGR_CONTROL0), word);
-        }
+        let Some(control) = control else {
+            return true;
+        };
+        let resumed = halt::resume_words(control)
+            .into_iter()
+            .all(|word| self.pci_write32_checked(u64::from(halt::SMS_DBGR_CONTROL0), word).is_ok());
+        self.gr0_halt_handed_off = !resumed;
+        resumed
     }
 
     /// Ends a halt that [`Self::gv100_halt_gr0`] left to a reset in the runtime thread, before runlist 0 is
@@ -7433,7 +7440,9 @@ impl LiveEngine {
         let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
             return false;
         };
-        self.gv100_resume_sms(Some(control).filter(|&word| halt::is_stopped(word)));
+        if halt::is_stopped(control) {
+            return self.gv100_resume_sms(Some(control));
+        }
         self.gr0_halt_handed_off = false;
         true
     }
@@ -7516,7 +7525,7 @@ impl LiveEngine {
             }
             let (sm_control, halted) = self.gv100_halt_gr0();
             if only_halted && !halted {
-                self.gv100_resume_sms(sm_control);
+                let _ = self.gv100_resume_sms(sm_control);
                 let _ = self.restore_runlist_after_rc(0, orig_disabled);
                 return false;
             }
@@ -7528,10 +7537,10 @@ impl LiveEngine {
                     || reset_rc == ERR_EINPROGRESS
                     || is_gr_reset_in_flight(self.pci)
                 {
-                    self.gr0_halt_handed_off = sm_control.is_some();
+                    self.gr0_halt_handed_off |= sm_control.is_some();
                     self.defer_sched_restore_after_gr_reset();
                 } else {
-                    self.gv100_resume_sms(sm_control);
+                    let _ = self.gv100_resume_sms(sm_control);
                     let _ = self.restore_runlist_after_rc(0, orig_disabled);
                 }
                 return false;
@@ -27863,6 +27872,15 @@ mod tests {
             assert_eq!(writes(), []);
             assert!(eng.gr0_halt_handed_off);
             set_control(control_after);
+            if !expected.is_empty() {
+                mock.with(|m| m.fail_reg_writes.push(bcast));
+                assert!(eng.retry_pending_rc_sched_restores());
+                assert!(eng.gr0_halt_handed_off);
+                mock.with(|m| {
+                    m.fail_reg_writes.clear();
+                    m.reg_writes.clear();
+                });
+            }
             assert!(!eng.retry_pending_rc_sched_restores());
             let writes = writes();
             assert_eq!(writes[..expected.len()], *expected);
