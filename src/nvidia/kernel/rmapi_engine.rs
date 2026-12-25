@@ -7294,8 +7294,10 @@ impl LiveEngine {
     /// background reclaim on failure so an occupied runlist never stays stranded paused.
     fn restore_runlist_after_rc(&mut self, runlist: u32, orig_disabled: bool) -> bool {
         let rl_bit = 1u32 << (runlist & 31);
-        if runlist == 0 {
-            self.gv100_release_handed_off_halt();
+        if runlist == 0 && !self.gv100_release_handed_off_halt() {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::uvm_node::queue_rc_sched_restore_reclaim();
+            return false;
         }
         let restored = {
             let mut io = self.scrub_ce_io(None);
@@ -7377,8 +7379,8 @@ impl LiveEngine {
             if (pending & bit) == 0 || (rl == 0 && gr_in_flight) {
                 continue;
             }
-            if rl == 0 {
-                self.gv100_release_handed_off_halt();
+            if rl == 0 && !self.gv100_release_handed_off_halt() {
+                continue;
             }
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, rl);
@@ -7421,15 +7423,19 @@ impl LiveEngine {
     /// Ends a halt that [`Self::gv100_halt_gr0`] left to a reset in the runtime thread, before runlist 0 is
     /// scheduled again. A reset that failed before its pulse leaves the stop trigger set, and then no
     /// kernel would run. Nothing to do while that reset is in flight, or once it has cleared the trigger.
-    fn gv100_release_handed_off_halt(&mut self) {
+    /// Returns false, and runlist 0 must stay paused, when the trigger could not be read.
+    #[must_use]
+    fn gv100_release_handed_off_halt(&mut self) -> bool {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         if !self.gr0_halt_handed_off || is_gr_reset_in_flight(self.pci) {
-            return;
+            return true;
         }
-        if let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) {
-            self.gv100_resume_sms(Some(control).filter(|&word| halt::is_stopped(word)));
-            self.gr0_halt_handed_off = false;
-        }
+        let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
+            return false;
+        };
+        self.gv100_resume_sms(Some(control).filter(|&word| halt::is_stopped(word)));
+        self.gr0_halt_handed_off = false;
+        true
     }
 
     /// Resets GR0 to end a kernel of a group that is off for good but did not leave the engine, only once
@@ -11161,10 +11167,8 @@ impl Engine for LiveEngine {
         if st == status::OK
             && (self.scrub_ce.pending_sched_restore_mask & (1u32 << rl)) != 0
             && !(runlist == 0 && is_gr_reset_in_flight(self.pci))
+            && (runlist != 0 || self.gv100_release_handed_off_halt())
         {
-            if runlist == 0 {
-                self.gv100_release_handed_off_halt();
-            }
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
         }
@@ -12729,8 +12733,8 @@ impl LiveEnginePool {
                         if rl == 0 && is_gr_reset_in_flight(eng.pci) {
                             continue;
                         }
-                        if rl == 0 {
-                            eng.gv100_release_handed_off_halt();
+                        if rl == 0 && !eng.gv100_release_handed_off_halt() {
+                            continue;
                         }
                         let orig_disabled = (orig & bit) != 0;
                         if Self::restore_sched_disable_bit(eng, bit, orig_disabled) {
@@ -27849,6 +27853,16 @@ mod tests {
             assert_eq!(writes(), []);
             // SAFETY: as above.
             unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+            // An unreadable trigger keeps the runlist paused, on each path, and the halt on record.
+            let set_control = |value| {
+                mock.with(|m| m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), value))
+            };
+            set_control(0xbadf_1100);
+            assert!(eng.retry_pending_rc_sched_restores());
+            assert!(!eng.restore_runlist_after_rc(0, false));
+            assert_eq!(writes(), []);
+            assert!(eng.gr0_halt_handed_off);
+            set_control(control_after);
             assert!(!eng.retry_pending_rc_sched_restores());
             let writes = writes();
             assert_eq!(writes[..expected.len()], *expected);
