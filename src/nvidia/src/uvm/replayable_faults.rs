@@ -728,8 +728,8 @@ impl ReplayableFaultRing {
     /// instance block is returned to the free pool. Preserves `VALID`, aperture bits, and
     /// `fault_addr` while clearing the instance address to `0` AND marking `fault_type` fatal
     /// (`1 = PDE_SIZE`) so a retired channel's delayed nonfatal packet can never enter
-    /// `FaultPageMapper` and modify another client's GPU page tables; instead it cancels and
-    /// reports as unattributable (`inst_ptr == 0`).
+    /// `FaultPageMapper` and modify another client's GPU page tables; instead
+    /// `service_batch_with_cancel_delivery` consumes it without a cancel or a report.
     pub fn invalidate_unread_ring_inst(&self, ring: &mut [[u32; 8]], inst_ptr: u64) {
         if inst_ptr == 0 || !self.enabled || self.max_entries == 0 {
             return;
@@ -1161,6 +1161,12 @@ impl ReplayableFaultRing {
         let mut multi_pdb = false;
 
         for fault in &scratch[..fetched.coalesced_count] {
+            // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
+            // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
+            // cancel the serviceable faults of every other context instead.
+            if fault.is_fatal && fault.inst_ptr == 0 {
+                continue;
+            }
             if fault.is_fatal {
                 cancelled += 1;
                 if first_cancelled.is_none() {
@@ -2349,8 +2355,8 @@ mod tests {
         ring_state.invalidate_cancelled_inst(retired_inst);
         ring_state.invalidate_unread_ring_inst(&mut buf, retired_inst);
 
-        // Drain all 18 cancelled identities; retired channel 16 must report inst_ptr == 0
-        // with its VA intact, while unread live channel 17 keeps its full inst_ptr.
+        // Drain the other 17 cancelled identities; the scrubbed packet of retired channel 16 is
+        // consumed without a report, while unread live channel 17 keeps its full inst_ptr.
         let mut drained = std::vec::Vec::new();
         while ring_state.has_pending_faults(&mut gpu, &buf).unwrap() {
             let s = ring_state
@@ -2360,8 +2366,8 @@ mod tests {
                 drained.push((f.inst_ptr, f.page_va));
             }
         }
-        assert_eq!(drained.len(), total);
-        assert!(drained.contains(&(0, retired_va)));
+        assert_eq!(drained.len(), total - 1);
+        assert!(!drained.iter().any(|&(_, va)| va == retired_va));
         assert!(!drained.iter().any(|&(inst, _)| inst == retired_inst));
         assert!(drained.contains(&(live_inst, live_va)));
     }
@@ -2411,11 +2417,54 @@ mod tests {
             .unwrap();
         assert_eq!(mapper.mapped_calls, 1);
         assert_eq!(s.pages_mapped, 1);
-        assert_eq!(s.cancelled, 1);
-        assert_eq!(
-            s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
-            Some((0, retired_va))
-        );
+        assert_eq!(s.cancelled, 0);
+        assert!(s.first_cancelled.is_none());
+    }
+
+    /// #2719: a crashed channel leaves many unread packets. Once its instance block is freed they
+    /// must drain without `REPLAY_CANCEL_GLOBAL`, which would cancel the faults of other contexts.
+    #[test]
+    fn scrubbed_packets_drain_without_a_global_cancel() {
+        struct MapAll;
+        impl FaultPageMapper for MapAll {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                assert_ne!(fault.inst_ptr, 0);
+                FaultMapResult::Mapped {
+                    pdb_phys: 0x3000_0000,
+                }
+            }
+        }
+
+        const CRASHED: usize = 3 * MAX_QUEUED_CANCELLED_FAULTS;
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 64, false).unwrap();
+        let mut buf = [[0u32; 8]; 64];
+        let crashed_inst = 0x10_0000;
+        for (i, slot) in buf.iter_mut().enumerate().take(CRASHED) {
+            *slot = make_pkt(crashed_inst, 0x7000_0000 + ((i as u64) << 12), 2, 0, true);
+        }
+        // Another context's serviceable fault is behind them.
+        buf[CRASHED] = make_pkt(0x20_0000, 0x8000_0000, 2, 0, true);
+        gpu.put = CRASHED as u32 + 1;
+        ring_state.invalidate_unread_ring_inst(&mut buf, crashed_inst);
+
+        let mut scratch = [CoalescedFault::empty(); 32];
+        let (mut raw, mut mapped) = (0, 0);
+        while ring_state.has_pending_faults(&mut gpu, &buf).unwrap() {
+            let s = ring_state
+                .service_batch(&mut gpu, &mut buf, &mut scratch, &mut MapAll)
+                .unwrap();
+            assert_ne!(s.raw_fetched, 0);
+            assert_eq!(s.cancelled, 0);
+            assert!(s.first_cancelled.is_none());
+            assert_eq!(s.replay_issued, ReplayType::Start);
+            raw += s.raw_fetched;
+            mapped += s.pages_mapped;
+        }
+        assert_eq!(raw, CRASHED as u32 + 1);
+        assert_eq!(mapped, 1);
+        assert_eq!(ring_state.total_cancels, 0);
     }
 
     #[test]
