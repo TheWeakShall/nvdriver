@@ -3632,11 +3632,15 @@ fn live_stop_unconfirmed(evict: NvStatus) -> bool {
 /// stock, whose UVM unmaps whatever RM answered: unmapping makes a channel that still runs fault, and RC stops it.
 /// Keeping its mappings instead let such a kernel run on into the preempt-timeout recovery, which lost a GV100
 /// (#2107: a killed kernel storing to memory).
+///
+/// With `teardown` (every channel of the GPU VA space stops for good) a preempt that timed out is followed by
+/// [`recover_stuck_group`], so that the kernel is gone before UVM unmaps (#2143).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
     handle: u32,
     immediate: bool,
+    teardown: bool,
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
@@ -3651,11 +3655,50 @@ pub(crate) unsafe fn stop_channel_context(
         let node = &mut *ptr;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let evict = stop_live_channel(&mut node.classes.channels, engines, client, handle);
+        if teardown && evict == Some(NvStatus(0x65)) {
+            recover_stuck_group(client, handle);
+        }
         // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
         if evict.is_some_and(live_stop_unconfirmed) {
             return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped
+    }
+}
+
+/// Ends the kernel of a group that did not leave GR0 in time, while its memory is still mapped: turns the
+/// group off for good, halts the SMs and resets GR0 (`LiveEngine::rc_reset_stuck_gr0`). Without it the
+/// kernel runs on until it faults on what UVM unmapped (Xid 31). When the SMs do not halt there is no
+/// reset, and the unmap and RC end the kernel as before (stock divergence SD-258).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn recover_stuck_group(client: u32, handle: u32) {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
+    // The IRQ handle is quiesced before the engine is borrowed and rearmed after its last use.
+    unsafe {
+        let node = &mut *RMAPI_NODE_PTR;
+        let channels = &mut node.classes.channels;
+        let Some(info) = channels.channel_info(client, handle).filter(|info| info.runlist == 0) else {
+            return;
+        };
+        let irq = crate::rmapi_engine::lookup_live_irq_handle(info.gpu);
+        if !irq.is_null() && crate::rmapi_engine::quiesce_irq_handle(irq) != 0 {
+            return;
+        }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(eng) = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)
+            && channels.disable_group_for_reset(eng, client, info.group) == nv_rs_core::rmapi::status::OK
+        {
+            let instance = info.instance.address;
+            let sole = channels.can_reset_shared_gr0_for_instance(info.gpu, instance);
+            let table = &*channels;
+            let _ = eng.rc_reset_stuck_gr0(sole, &|inst| {
+                table.group_owns_instance(info.gpu, client, info.group, instance, inst)
+            });
+        }
+        if !irq.is_null() {
+            let _ = crate::rmapi_engine::rearm_irq_handle(irq);
+        }
     }
 }
 

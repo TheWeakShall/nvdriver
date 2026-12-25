@@ -3022,7 +3022,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     // Forward stock UVM's bImmediate as nvGpuOpsStopChannel does
                     // (nv_gpu_ops.c:10960). nvUvmInterfaceStopChannel returns void.
                     #[cfg(not(nv_rs_edu_guest))]
-                    let _ = crate::rmapi_node::stop_channel_context(client, handle, immediate);
+                    let _ = 
+                        crate::rmapi_node::stop_channel_context(client, handle, immediate, false);
                     #[cfg(nv_rs_edu_guest)]
                     let _ = (client, handle);
                 }

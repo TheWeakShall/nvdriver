@@ -6140,7 +6140,18 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate, false) })
+    }
+
+    fn stop_channel_for_teardown(
+        &mut self,
+        channel: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        let client = (channel >> 32) as u32;
+        let handle = channel as u32;
+        // SAFETY: UVM holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
+        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate, true) })
     }
 
     fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
