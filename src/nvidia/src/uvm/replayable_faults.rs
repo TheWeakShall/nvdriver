@@ -193,6 +193,9 @@ pub struct PutStatus {
     pub overflow: bool,
 }
 
+/// Fatal fault type (`PDE_SIZE`) that `invalidate_unread_ring_inst` stamps on a scrubbed packet.
+const SCRUBBED_FAULT_TYPE: u8 = 1;
+
 /// Returns `true` if `fault_type` (`NV_PFAULT_FAULT_TYPE_*`, `hwref/volta/gv100/dev_fault.h:68-83`)
 /// is a fatal MMU fault that cannot be resolved by mapping a page.
 ///
@@ -746,9 +749,9 @@ impl ReplayableFaultRing {
             if pkt_inst == inst_ptr {
                 slot[0] = w0 & 0xfff;
                 slot[1] = 0;
-                // Mark fatal (`fault_type = 1`, `is_fatal_fault_type(1) == true`) while
+                // Mark fatal (`is_fatal_fault_type(SCRUBBED_FAULT_TYPE) == true`) while
                 // preserving VALID (bit 31) and all other packet metadata bits.
-                slot[7] = (slot[7] & !0x1f) | 1;
+                slot[7] = (slot[7] & !0x1f) | SCRUBBED_FAULT_TYPE as u32;
             }
         }
     }
@@ -1163,8 +1166,9 @@ impl ReplayableFaultRing {
         for fault in &scratch[..fetched.coalesced_count] {
             // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
             // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
-            // cancel the serviceable faults of every other context instead.
-            if fault.is_fatal && fault.inst_ptr == 0 {
+            // cancel the serviceable faults of every other context instead. A fatal packet with
+            // instance 0 and another fault type did not come from the scrub: it is cancelled.
+            if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
                 continue;
             }
             if fault.is_fatal {
@@ -2465,6 +2469,32 @@ mod tests {
         assert_eq!(raw, CRASHED as u32 + 1);
         assert_eq!(mapped, 1);
         assert_eq!(ring_state.total_cancels, 0);
+    }
+
+    #[test]
+    fn unscrubbed_fatal_packet_with_instance_zero_is_still_cancelled() {
+        struct NoMap;
+        impl FaultPageMapper for NoMap {
+            fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
+                panic!("a fatal packet must not reach the mapper");
+            }
+        }
+
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        // fault_type = 3 (VA_LIMIT_VIOLATION), which the scrub never writes.
+        buf[0] = make_pkt(0, 0x7000_0000, 3, 0, true);
+        gpu.put = 1;
+
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let s = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut NoMap)
+            .unwrap();
+        assert_eq!(s.cancelled, 1);
+        assert_eq!(s.first_cancelled.map(|f| f.page_va), Some(0x7000_0000));
+        assert_eq!(s.replay_issued, ReplayType::CancelGlobal);
     }
 
     #[test]
