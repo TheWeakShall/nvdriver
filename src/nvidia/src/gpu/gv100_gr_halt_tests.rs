@@ -74,6 +74,7 @@ fn only_the_pbdmas_of_the_runlist_count() {
 #[test]
 fn stop_and_resume_keep_the_other_debugger_bits() {
     assert_eq!(stop_word(0x1c00), 0x8000_1c01);
+    assert!(is_stopped(0x8000_1c01) && !is_stopped(0x4000_1c01));
     assert_eq!(resume_words(0x1c01), [0x1c01, 0x4000_1c01]);
     assert_eq!(resume_words(0x8000_1c01), [0x1c01, 0x4000_1c01]);
 }

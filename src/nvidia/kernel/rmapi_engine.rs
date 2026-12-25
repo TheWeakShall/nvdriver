@@ -1840,6 +1840,9 @@ pub struct LiveEngine {
     /// `CaptureRefused` pre-clear (or in-flight GR reset) so the preempt-timeout path
     /// applies the same shared-GR0 capture veto as `rc_clear_engine_faults`.
     pub(crate) rc_shared_gr_capture_vetoed: bool,
+    /// The SMs were halted for a GR0 reset that the runtime thread still owned when RC returned
+    /// ([`Self::gv100_release_handed_off_halt`]).
+    gr0_halt_handed_off: bool,
 }
 
 struct CheckedBar0Io<'a>(&'a mut LiveEngine);
@@ -2053,6 +2056,7 @@ impl LiveEngine {
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
             rc_shared_gr_capture_vetoed: false,
+            gr0_halt_handed_off: false,
         }
     }
 
@@ -7290,6 +7294,9 @@ impl LiveEngine {
     /// background reclaim on failure so an occupied runlist never stays stranded paused.
     fn restore_runlist_after_rc(&mut self, runlist: u32, orig_disabled: bool) -> bool {
         let rl_bit = 1u32 << (runlist & 31);
+        if runlist == 0 {
+            self.gv100_release_handed_off_halt();
+        }
         let restored = {
             let mut io = self.scrub_ce_io(None);
             nv_rs_core::gpu::gv100_ce_scrub::restore_or_release_sched_bit(
@@ -7370,6 +7377,9 @@ impl LiveEngine {
             if (pending & bit) == 0 || (rl == 0 && gr_in_flight) {
                 continue;
             }
+            if rl == 0 {
+                self.gv100_release_handed_off_halt();
+            }
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, rl);
         }
@@ -7405,6 +7415,20 @@ impl LiveEngine {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         for word in control.into_iter().flat_map(halt::resume_words) {
             self.wr32(u64::from(halt::SMS_DBGR_CONTROL0), word);
+        }
+    }
+
+    /// Ends a halt that [`Self::gv100_halt_gr0`] left to a reset in the runtime thread, before runlist 0 is
+    /// scheduled again. A reset that failed before its pulse leaves the stop trigger set, and then no
+    /// kernel would run. Nothing to do while that reset is in flight, or once it has cleared the trigger.
+    fn gv100_release_handed_off_halt(&mut self) {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        if !self.gr0_halt_handed_off || is_gr_reset_in_flight(self.pci) {
+            return;
+        }
+        if let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) {
+            self.gv100_resume_sms(Some(control).filter(|&word| halt::is_stopped(word)));
+            self.gr0_halt_handed_off = false;
         }
     }
 
@@ -7498,6 +7522,7 @@ impl LiveEngine {
                     || reset_rc == ERR_EINPROGRESS
                     || is_gr_reset_in_flight(self.pci)
                 {
+                    self.gr0_halt_handed_off = sm_control.is_some();
                     self.defer_sched_restore_after_gr_reset();
                 } else {
                     self.gv100_resume_sms(sm_control);
@@ -11137,6 +11162,9 @@ impl Engine for LiveEngine {
             && (self.scrub_ce.pending_sched_restore_mask & (1u32 << rl)) != 0
             && !(runlist == 0 && is_gr_reset_in_flight(self.pci))
         {
+            if runlist == 0 {
+                self.gv100_release_handed_off_halt();
+            }
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
         }
@@ -12700,6 +12728,9 @@ impl LiveEnginePool {
                         }
                         if rl == 0 && is_gr_reset_in_flight(eng.pci) {
                             continue;
+                        }
+                        if rl == 0 {
+                            eng.gv100_release_handed_off_halt();
                         }
                         let orig_disabled = (orig & bit) != 0;
                         if Self::restore_sched_disable_bit(eng, bit, orig_disabled) {
@@ -27755,6 +27786,75 @@ mod tests {
                 eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &ours);
             });
             assert_eq!((&writes[..2], resets), (&halt_writes[..], 1));
+        }
+    }
+
+    /// A reset still in flight when RC returns owns the halt. If it then fails, the SMs run again before
+    /// runlist 0 is scheduled; if it cleared the stop trigger, nothing is written.
+    #[test]
+    fn a_halt_left_to_a_late_gr0_reset_is_released_before_scheduling() {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        }
+        const INST: u64 = 0x1_7c4a_8000;
+        let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
+        for (control_after, expected) in
+            [(0x8000_1c01, &[(bcast, 0x1c01), (bcast, 0x4000_1c01)][..]), (0x1c00, &[][..])]
+        {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            mock.with(|m| {
+                for (reg, value) in [
+                    (0x40_9b00, 0x8000_0000 | (INST >> 12) as u32),
+                    (0x40_0700, 0x0124_2081),
+                    (0x2640, 0x9000_d000),
+                    (TSG_PREEMPT_REG, 0),
+                    (0x2284, 0),
+                    (u64::from(halt::FECS_FS), 1),
+                    (u64::from(halt::GPC0_FS_GPC), 1),
+                    (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c01),
+                    (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
+                    (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, 0x11),
+                ] {
+                    m.plain_regs.insert(reg, value);
+                }
+            });
+            // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_gr_reset_arm(true, -115) };
+            assert!(!eng.rc_reset_stuck_gr0(false, &|inst| inst == INST));
+            assert!(eng.gr0_halt_handed_off);
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+            mock.with(|m| {
+                m.reg_writes.clear();
+                m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), control_after);
+            });
+            let writes = || {
+                mock.with(|m| {
+                    m.reg_writes
+                        .iter()
+                        .copied()
+                        .filter(|&(reg, _)| reg == bcast || reg == SCHED_DISABLE_REG)
+                        .collect::<Vec<_>>()
+                })
+            };
+            // SAFETY: as above.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+            assert!(eng.retry_pending_rc_sched_restores());
+            assert_eq!(writes(), []);
+            // SAFETY: as above.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+            assert!(!eng.retry_pending_rc_sched_restores());
+            let writes = writes();
+            assert_eq!(writes[..expected.len()], *expected);
+            assert_eq!(writes.len(), expected.len() + 1);
+            assert_eq!(writes[expected.len()].0, SCHED_DISABLE_REG);
+            assert!(!eng.gr0_halt_handed_off);
         }
     }
 

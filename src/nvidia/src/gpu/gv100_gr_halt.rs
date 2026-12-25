@@ -36,6 +36,11 @@ pub const fn stop_word(control: u32) -> u32 {
     (control & !RUN_TRIGGER) | STOP_TRIGGER | DEBUGGER_MODE_ON
 }
 
+/// Whether `DBGR_CONTROL0` has the stop trigger set.
+pub const fn is_stopped(control: u32) -> bool {
+    control & STOP_TRIGGER != 0
+}
+
 /// The two words that let halted SMs run again, from the word that was there before the halt.
 pub const fn resume_words(control: u32) -> [u32; 2] {
     let idle = control & !(STOP_TRIGGER | RUN_TRIGGER);

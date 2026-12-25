@@ -6870,13 +6870,21 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Turns every channel of the group off for good, before an engine reset that its contexts do
-    /// not survive: none may be scheduled again.
+    /// not survive: none may be scheduled again. INVALID_STATE, and nothing changes, when the group has a
+    /// channel in another address space than `space`, the one that goes: that channel may live on.
     pub fn disable_group_for_reset<E: Engine + ?Sized>(
         &mut self,
         engine: &mut E,
         client: u32,
         group: u32,
+        space: u32,
     ) -> NvStatus {
+        if self
+            .members(client, group)
+            .any(|member| member.space != space)
+        {
+            return status::INVALID_STATE;
+        }
         let mut disabled = status::OK;
         for member in self.channels.iter_mut().flatten() {
             if !member.retire_pending && member.client == client && member.group == group {

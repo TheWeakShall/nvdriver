@@ -3685,19 +3685,42 @@ unsafe fn recover_stuck_group(client: u32, handle: u32) {
         if !irq.is_null() && crate::rmapi_engine::quiesce_irq_handle(irq) != 0 {
             return;
         }
+        let mut faults = crate::rmapi_engine::FatalFaultBatch::new(info.gpu);
+        let mut generation = 0;
+        let mut pci = ptr::null_mut();
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if let Some(eng) = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)
-            && channels.disable_group_for_reset(eng, client, info.group) == nv_rs_core::rmapi::status::OK
+            && channels.disable_group_for_reset(eng, client, info.group, info.space)
+                == nv_rs_core::rmapi::status::OK
         {
+            generation = eng.runtime_gen;
+            pci = eng.pci;
             let instance = info.instance.address;
             let sole = channels.can_reset_shared_gr0_for_instance(info.gpu, instance);
             let table = &*channels;
             let _ = eng.rc_reset_stuck_gr0(sole, &|inst| {
                 table.group_owns_instance(info.gpu, client, info.group, instance, inst)
             });
+            if !irq.is_null() && !crate::rmapi_engine::is_gr_reset_in_flight(pci) {
+                eng.refresh_pgraph_irq_servicer(false, &mut faults);
+            }
         }
-        if !irq.is_null() {
-            let _ = crate::rmapi_engine::rearm_irq_handle(irq);
+        // As in `nv_rs_rmapi_rc_recover_fault`: captured faults first, then the IRQ, which waits for a
+        // GR0 reset that the runtime thread still owns.
+        crate::rmapi_engine::schedule_pgraph_rc_batch(info.gpu, generation, &mut faults);
+        if irq.is_null() {
+            return;
+        }
+        if crate::rmapi_engine::is_gr_reset_in_flight(pci) {
+            crate::rmapi_engine::mark_irq_rearm_after_gr_reset(info.gpu, pci);
+            if !crate::rmapi_engine::is_gr_reset_in_flight(pci) {
+                crate::rmapi_engine::notify_gr_reset_complete(pci);
+            }
+        } else {
+            let err = crate::rmapi_engine::rearm_irq_handle(irq);
+            if err != 0 {
+                crate::rmapi_engine::note_irq_rearm_failure(pci, err);
+            }
         }
     }
 }
