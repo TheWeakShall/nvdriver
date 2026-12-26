@@ -3691,18 +3691,20 @@ unsafe fn recover_stuck_group(client: u32, handle: u32) {
         // Kept from the check that skipped the refresh: the reset may end before the next one.
         let mut reset_in_flight = false;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if let Some(eng) = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)
-            && channels.disable_group_for_reset(eng, client, info.group, info.space)
-                == nv_rs_core::rmapi::status::OK
-        {
+        if let Some(eng) = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active) {
             generation = eng.runtime_gen;
             pci = eng.pci;
-            let instance = info.instance.address;
-            let sole = channels.can_reset_shared_gr0_for_instance(info.gpu, instance);
-            let table = &*channels;
-            let _ = eng.rc_reset_stuck_gr0(sole, &|inst| {
-                table.group_owns_instance(info.gpu, client, info.group, instance, inst)
-            });
+            // Without the group off there is no reset, but the IRQ below still needs the refresh.
+            if channels.disable_group_for_reset(eng, client, info.group, info.space)
+                == nv_rs_core::rmapi::status::OK
+            {
+                let instance = info.instance.address;
+                let sole = channels.can_reset_shared_gr0_for_instance(info.gpu, instance);
+                let table = &*channels;
+                let _ = eng.rc_reset_stuck_gr0(sole, &|inst| {
+                    table.group_owns_instance(info.gpu, client, info.group, instance, inst)
+                });
+            }
             reset_in_flight = crate::rmapi_engine::is_gr_reset_in_flight(pci);
             if !irq.is_null() && !reset_in_flight {
                 eng.refresh_pgraph_irq_servicer(false, &mut faults);

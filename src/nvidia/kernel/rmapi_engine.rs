@@ -1844,6 +1844,9 @@ pub struct LiveEngine {
     /// still owned the GR0 reset when RC returned, or the writes that end the halt failed
     /// ([`Self::gv100_release_handed_off_halt`]).
     gr0_halt_handed_off: Option<u32>,
+    /// A write of [`Self::gv100_resume_sms`] failed: the stop trigger may be clear, but the SMs may still wait
+    /// for the run trigger.
+    gr0_resume_unfinished: bool,
 }
 
 struct CheckedBar0Io<'a>(&'a mut LiveEngine);
@@ -2058,6 +2061,7 @@ impl LiveEngine {
             pt_quiescence_unconfirmed: false,
             rc_shared_gr_capture_vetoed: false,
             gr0_halt_handed_off: None,
+            gr0_resume_unfinished: false,
         }
     }
 
@@ -7409,6 +7413,7 @@ impl LiveEngine {
         // The word of an earlier halt that is not over is the one to go back to.
         let control = self.gr0_halt_handed_off.unwrap_or(control);
         self.wr32(u64::from(halt::SMS_DBGR_CONTROL0), halt::stop_word(control));
+        self.gr0_resume_unfinished = false;
         let halted = wait_while(HALT_LIMIT_US, || halt::sm_running(|reg| self.read_pri_register(reg)));
         let unloaded =
             wait_while(HALT_LIMIT_US, || halt::pbdma_loaded(0, |reg| self.read_pri_register(reg)));
@@ -7426,12 +7431,14 @@ impl LiveEngine {
             .into_iter()
             .all(|word| self.pci_write32_checked(u64::from(halt::SMS_DBGR_CONTROL0), word).is_ok());
         self.gr0_halt_handed_off = (!resumed).then_some(control);
+        self.gr0_resume_unfinished = !resumed;
         resumed
     }
 
     /// Ends a halt that [`Self::gv100_halt_gr0`] left to a reset in the runtime thread, before runlist 0 is
     /// scheduled again. A reset that failed before its pulse leaves the stop trigger set, and then no
     /// kernel would run. Nothing to do while that reset is in flight, or once it has cleared the trigger.
+    /// A resume that failed half-way is written again in full.
     /// Returns false, and runlist 0 must stay paused, when the trigger could not be read.
     #[must_use]
     fn gv100_release_handed_off_halt(&mut self) -> bool {
@@ -7445,7 +7452,7 @@ impl LiveEngine {
         let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
             return false;
         };
-        if halt::is_stopped(control) {
+        if self.gr0_resume_unfinished || halt::is_stopped(control) {
             return self.gv100_resume_sms(Some(before));
         }
         self.gr0_halt_handed_off = None;
@@ -15003,6 +15010,8 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        /// Like `fail_reg_writes`, but only for this value.
+        fail_reg_write_words: Vec<(u64, u32)>,
         /// CCSR status word and command bit (0x400 enable, 0x800 disable) whose writes fail.
         fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
@@ -15083,6 +15092,7 @@ mod tests {
                 busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                fail_reg_write_words: Vec::new(),
                 fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 bar1_bytes: None,
@@ -15305,6 +15315,7 @@ mod tests {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
             if self.fail_reg_writes.contains(&offset)
+                || self.fail_reg_write_words.contains(&(offset, val))
                 || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
             {
                 return Err(status::INVALID_STATE);
@@ -27881,8 +27892,18 @@ mod tests {
                 mock.with(|m| m.fail_reg_writes.push(bcast));
                 assert!(eng.retry_pending_rc_sched_restores());
                 assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00));
+                // Only the run trigger fails: the stop trigger reads 0 then, but the SMs do not run yet.
                 mock.with(|m| {
                     m.fail_reg_writes.clear();
+                    m.fail_reg_write_words.push((bcast, 0x4000_1c00));
+                });
+                assert!(eng.retry_pending_rc_sched_restores());
+                set_control(0x1c00);
+                assert!(eng.retry_pending_rc_sched_restores());
+                assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00));
+                assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+                mock.with(|m| {
+                    m.fail_reg_write_words.clear();
                     m.reg_writes.clear();
                 });
             }
