@@ -1840,10 +1840,10 @@ pub struct LiveEngine {
     /// `CaptureRefused` pre-clear (or in-flight GR reset) so the preempt-timeout path
     /// applies the same shared-GR0 capture veto as `rc_clear_engine_faults`.
     pub(crate) rc_shared_gr_capture_vetoed: bool,
-    /// The SMs were halted for a GR0 reset that the runtime thread still owned when RC returned, or
-    /// the writes that end the halt failed
+    /// The `DBGR_CONTROL0` word from before a halt of the SMs that may not be over: the runtime thread
+    /// still owned the GR0 reset when RC returned, or the writes that end the halt failed
     /// ([`Self::gv100_release_handed_off_halt`]).
-    gr0_halt_handed_off: bool,
+    gr0_halt_handed_off: Option<u32>,
 }
 
 struct CheckedBar0Io<'a>(&'a mut LiveEngine);
@@ -2057,7 +2057,7 @@ impl LiveEngine {
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
             rc_shared_gr_capture_vetoed: false,
-            gr0_halt_handed_off: false,
+            gr0_halt_handed_off: None,
         }
     }
 
@@ -7406,6 +7406,8 @@ impl LiveEngine {
         let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
             return (None, false);
         };
+        // The word of an earlier halt that is not over is the one to go back to.
+        let control = self.gr0_halt_handed_off.unwrap_or(control);
         self.wr32(u64::from(halt::SMS_DBGR_CONTROL0), halt::stop_word(control));
         let halted = wait_while(HALT_LIMIT_US, || halt::sm_running(|reg| self.read_pri_register(reg)));
         let unloaded =
@@ -7423,7 +7425,7 @@ impl LiveEngine {
         let resumed = halt::resume_words(control)
             .into_iter()
             .all(|word| self.pci_write32_checked(u64::from(halt::SMS_DBGR_CONTROL0), word).is_ok());
-        self.gr0_halt_handed_off = !resumed;
+        self.gr0_halt_handed_off = (!resumed).then_some(control);
         resumed
     }
 
@@ -7434,16 +7436,19 @@ impl LiveEngine {
     #[must_use]
     fn gv100_release_handed_off_halt(&mut self) -> bool {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
-        if !self.gr0_halt_handed_off || is_gr_reset_in_flight(self.pci) {
+        let Some(before) = self.gr0_halt_handed_off else {
+            return true;
+        };
+        if is_gr_reset_in_flight(self.pci) {
             return true;
         }
         let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
             return false;
         };
         if halt::is_stopped(control) {
-            return self.gv100_resume_sms(Some(control));
+            return self.gv100_resume_sms(Some(before));
         }
-        self.gr0_halt_handed_off = false;
+        self.gr0_halt_handed_off = None;
         true
     }
 
@@ -7537,7 +7542,7 @@ impl LiveEngine {
                     || reset_rc == ERR_EINPROGRESS
                     || is_gr_reset_in_flight(self.pci)
                 {
-                    self.gr0_halt_handed_off |= sm_control.is_some();
+                    self.gr0_halt_handed_off = sm_control.or(self.gr0_halt_handed_off);
                     self.defer_sched_restore_after_gr_reset();
                 } else {
                     let _ = self.gv100_resume_sms(sm_control);
@@ -27803,7 +27808,7 @@ mod tests {
     }
 
     /// A reset still in flight when RC returns owns the halt. If it then fails, the SMs run again before
-    /// runlist 0 is scheduled; if it cleared the stop trigger, nothing is written.
+    /// runlist 0 is scheduled, with debugger mode off as it was; if it cleared the stop trigger, nothing is written.
     #[test]
     fn a_halt_left_to_a_late_gr0_reset_is_released_before_scheduling() {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
@@ -27814,7 +27819,7 @@ mod tests {
         const INST: u64 = 0x1_7c4a_8000;
         let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
         for (control_after, expected) in
-            [(0x8000_1c01, &[(bcast, 0x1c01), (bcast, 0x4000_1c01)][..]), (0x1c00, &[][..])]
+            [(0x8000_1c01, &[(bcast, 0x1c00), (bcast, 0x4000_1c00)][..]), (0x1c00, &[][..])]
         {
             let mock = MockPraminGuard::install();
             let mut eng = LiveEngine::new();
@@ -27831,7 +27836,7 @@ mod tests {
                     (0x2284, 0),
                     (u64::from(halt::FECS_FS), 1),
                     (u64::from(halt::GPC0_FS_GPC), 1),
-                    (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c01),
+                    (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c00),
                     (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
                     (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, 0x11),
                 ] {
@@ -27841,7 +27846,7 @@ mod tests {
             // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
             unsafe { nv_rs_test_gr_reset_arm(true, -115) };
             assert!(!eng.rc_reset_stuck_gr0(false, &|inst| inst == INST));
-            assert!(eng.gr0_halt_handed_off);
+            assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00));
             assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
             mock.with(|m| {
                 m.reg_writes.clear();
@@ -27870,12 +27875,12 @@ mod tests {
             assert!(eng.retry_pending_rc_sched_restores());
             assert!(!eng.restore_runlist_after_rc(0, false));
             assert_eq!(writes(), []);
-            assert!(eng.gr0_halt_handed_off);
+            assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00));
             set_control(control_after);
             if !expected.is_empty() {
                 mock.with(|m| m.fail_reg_writes.push(bcast));
                 assert!(eng.retry_pending_rc_sched_restores());
-                assert!(eng.gr0_halt_handed_off);
+                assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00));
                 mock.with(|m| {
                     m.fail_reg_writes.clear();
                     m.reg_writes.clear();
@@ -27886,7 +27891,7 @@ mod tests {
             assert_eq!(writes[..expected.len()], *expected);
             assert_eq!(writes.len(), expected.len() + 1);
             assert_eq!(writes[expected.len()].0, SCHED_DISABLE_REG);
-            assert!(!eng.gr0_halt_handed_off);
+            assert_eq!(eng.gr0_halt_handed_off, None);
         }
     }
 
