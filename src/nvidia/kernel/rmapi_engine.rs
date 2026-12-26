@@ -7418,19 +7418,17 @@ impl LiveEngine {
         self.scrub_ce.pending_sched_restore_mask != 0
     }
 
-    /// Brings GR0 of a GV100 to rest for its reset, with runlist 0 paused ([`nv_rs_core::gpu::gv100_gr_halt`]):
-    /// preempts the runlist, so that no PBDMA holds or loads the context of another program (it would lose its
-    /// channel to the reset, Xid 32), and halts the SMs, so that none still stores to memory. Returns
-    /// the `DBGR_CONTROL0` word for [`Self::gv100_resume_sms`], whether all SMs halted, and whether no PBDMA
-    /// has a channel loaded. An SM with an MMU fault pending never halts. The reset clears the stop trigger.
+    /// Brings GR0 of a GV100 (the caller checks that it is one) to rest for its reset, with runlist 0 paused
+    /// ([`nv_rs_core::gpu::gv100_gr_halt`]): preempts the runlist, so that no PBDMA holds or loads the context
+    /// of another program (it would lose its channel to the reset, Xid 32), and halts the SMs, so that none
+    /// still stores to memory. Returns the `DBGR_CONTROL0` word for [`Self::gv100_resume_sms`], whether all
+    /// SMs halted, and whether no PBDMA has a channel loaded. An SM with an MMU fault pending never halts. The
+    /// reset clears the stop trigger.
     #[inline(never)]
     fn gv100_halt_gr0(&mut self) -> (Option<u32>, bool, bool) {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         // An idle SM halts at once, a running one within 2 ms (measured).
         const HALT_LIMIT_US: u32 = 20_000;
-        if self.arch_mode != EngineArchMode::VoltaGv100 {
-            return (None, false, false);
-        }
         self.wr32(RUNLIST_PREEMPT_REG, 1);
         // The word of an earlier halt that is not over is the one to go back to.
         let control = self
@@ -7541,6 +7539,7 @@ impl LiveEngine {
     /// physically stuck on the faulting TSG and no uncaptured fatal PGRAPH exception is pending.
     /// With `only_halted` there is no reset unless [`Self::gv100_halt_gr0`] confirmed the halt. While a PBDMA
     /// may have a channel loaded, there is none either, except as sole occupant of the runlist in a recovery.
+    /// On any GPU but a GV100 it does nothing and returns false.
     #[inline(never)]
     fn rc_recover_preempt_timeout_local(
         &mut self,
@@ -7596,28 +7595,29 @@ impl LiveEngine {
                     }
                     (None, _) => allow_shared_gr_reset && gr_stuck,
                 };
-            // For a teardown, GR0 is clear only if it can be read that the group is not there.
+            // Whether it can be read that the group is not on GR0.
             let is_clear = |ctx: Option<u32>| {
-                !only_halted
-                    || ctx.is_some_and(|ctx| {
-                        !is_pri_fault_word(ctx)
-                            && (ctx & 0x8000_0000 == 0
-                                || is_faulting_context
-                                    .is_some_and(|is_ours| !is_ours(u64::from(ctx & 0x0fff_ffff) << 12)))
-                    })
+                ctx.is_some_and(|ctx| {
+                    !is_pri_fault_word(ctx)
+                        && (ctx & 0x8000_0000 == 0
+                            || is_faulting_context
+                                .is_some_and(|is_ours| !is_ours(u64::from(ctx & 0x0fff_ffff) << 12)))
+                })
             };
             if !may_reset {
                 let restored = self.restore_runlist_after_rc(0, orig_disabled);
-                return cleared && restored && is_clear(fecs_ctx);
+                return cleared && restored && (!only_halted || is_clear(fecs_ctx));
             }
             let (sm_control, halted, unloaded) = self.gv100_halt_gr0();
             // The kernel can have ended before the halt, and a context that a PBDMA had loaded came in. No
-            // other one comes in now. A teardown also needs no reset once nothing is loaded.
+            // other one comes in now. Only the recovery of the sole occupant of the runlist may reset GR0
+            // without a look at the context; else it must be there and of the group.
+            let must_see_ours = only_halted || !allow_shared_gr_reset;
             let ctx_after = self.read_pri_register(0x40_9b00);
             let still_there = is_faulting_context.is_none_or(|is_ours| {
-                ctx_after.map_or(!only_halted, |ctx| {
+                ctx_after.map_or(!must_see_ours, |ctx| {
                     nv_rs_core::gpu::gr_golden::rc_may_reset_gr(ctx, is_ours)
-                        && (!only_halted || ctx & 0x8000_0000 != 0)
+                        && (!must_see_ours || ctx & 0x8000_0000 != 0)
                 })
             });
             if !still_there {
@@ -8082,12 +8082,12 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        let mut gr0_released = true;
         if self.active && !self.pci.is_null() {
-            // The SMs run again, or GR0 never gets idle. The record is of this GPU and ends with its
-            // runtime: if a write fails here, the next activation asks the hardware.
-            let _ = self.gv100_release_handed_off_halt();
-            self.gr0_halt_handed_off = None;
-            self.gr0_resume_unfinished = false;
+            // The SMs run again, or GR0 never gets idle. While that is not confirmed (a reset is in flight, or
+            // a write failed), the scheduler stays off and this engine keeps its GPU, for the retry.
+            gr0_released = self.gv100_release_handed_off_halt();
+            runlist_clean &= gr0_released;
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
@@ -8182,9 +8182,8 @@ impl LiveEngine {
                         runlist_clean = false;
                     }
                 }
-            }
-            else {
-                scheduler_clean = self.end_sched_pauses();
+            } else {
+                scheduler_clean = gr0_released && self.end_sched_pauses();
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
@@ -8242,7 +8241,7 @@ impl LiveEngine {
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
             // `wait_gr_idle()` as CE runlist retirement confirmation.
-            if !runlist_clean && runlist_preempt_issued && recovery_ran {
+            if !runlist_clean && gr0_released && runlist_preempt_issued && recovery_ran {
                 for _ in 0..1_000 {
                     match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
                         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
@@ -12216,6 +12215,8 @@ impl LiveEnginePool {
             engine.free_fault_ring();
             engine.pt_quiescence_unconfirmed = false;
             engine.uvm_lifetime = 0;
+            engine.gr0_halt_handed_off = None;
+            engine.gr0_resume_unfinished = false;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
         }
@@ -27948,13 +27949,13 @@ mod tests {
         use nv_rs_core::rmapi::channel::Engine;
         const OURS: u64 = 0x1_7c4a_8000;
         let valid = |inst: u64| 0x8000_0000 | (inst >> 12) as u32;
-        // `FECS_CURRENT_CTX` after the halt, the resets of a teardown and of a channel recovery, and whether
-        // the teardown knows that GR0 is clear
+        // `FECS_CURRENT_CTX` after the halt, the resets of a teardown and of a channel recovery beside another
+        // group, and whether both know that GR0 is clear
         for (after, teardown, recovery, clear) in [
             (valid(OURS), 1, 1, true),
             (valid(0x1_7c40_0000), 0, 0, true),
-            ((OURS >> 12) as u32, 0, 1, true),
-            (0xbadf_1201, 0, 1, false),
+            ((OURS >> 12) as u32, 0, 0, true),
+            (0xbadf_1201, 0, 0, false),
         ] {
             for (is_teardown, resets) in [(true, teardown), (false, recovery)] {
                 let case = format!("{after:x} {is_teardown}");
@@ -27967,11 +27968,12 @@ mod tests {
                 });
                 // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
                 unsafe { nv_rs_test_gr_reset_arm(true, 0) };
-                if is_teardown {
-                    assert_eq!(eng.rc_reset_stuck_gr0(false, &|inst| inst == OURS), clear, "{case}");
+                let done = if is_teardown {
+                    eng.rc_reset_stuck_gr0(false, &|inst| inst == OURS)
                 } else {
-                    eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|inst| inst == OURS);
-                }
+                    eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|inst| inst == OURS)
+                };
+                assert_eq!(done, clear, "{case}");
                 // SAFETY: as above.
                 assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, resets, "{case}");
                 let resumed = (u64::from(halt::SMS_DBGR_CONTROL0), 0x4000_1c00);
@@ -28073,27 +28075,72 @@ mod tests {
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
     }
 
-    /// The SMs run again when the engine goes inactive. The record goes with it also when that failed: the
-    /// next GPU in this slot has nothing to do with it.
+    /// A GPU that is not a GV100 has no such recovery: no register is written and no reset is asked for.
     #[test]
-    fn deactivate_ends_a_halt_on_record() {
+    fn a_gr0_recovery_does_nothing_on_other_gpus() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const OURS: u64 = 0x1_7c4a_8000;
+        for arch in [EngineArchMode::Pascal(ChipId::Gp100), EngineArchMode::Maxwell(ChipId::Gm107)] {
+            for sole in [false, true] {
+                let mock = MockPraminGuard::install();
+                let mut eng = gr0_halt_test_engine(&mock, OURS);
+                eng.arch_mode = arch;
+                mock.with(|m| m.reg_writes.clear());
+                // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+                unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+                assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, sole, &|inst| inst == OURS));
+                // SAFETY: as above.
+                assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+                assert!(mock.with(|m| m.reg_writes.is_empty()));
+            }
+        }
+    }
+
+    /// The SMs run again when the engine goes inactive. If a write for that fails, or a reset is still in
+    /// flight, runlist 0 stays paused and the engine keeps its GPU, until a retry has ended the halt.
+    #[test]
+    fn deactivate_ends_a_halt_on_record_or_keeps_the_gpu() {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
+        const OURS: u64 = 0x1_7c4a_8000;
         let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
-        for writes_fail in [false, true] {
-            let mock = MockPraminGuard::install();
-            let mut eng = gr0_halt_test_engine(&mock, 0x1_7c4a_8000);
-            eng.gr0_halt_handed_off = Some(0x1c00);
-            eng.gr0_resume_unfinished = true;
-            mock.with(|m| {
-                m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), 0x8000_1c01);
-                if writes_fail {
-                    m.fail_reg_writes.push(bcast);
-                }
-                m.reg_writes.clear();
-            });
-            let _ = eng.deactivate();
-            assert_eq!((eng.gr0_halt_handed_off, eng.gr0_resume_unfinished), (None, false));
-            assert_eq!(mock.with(|m| m.reg_writes.contains(&(bcast, 0x4000_1c00))), !writes_fail);
+        for used_runlists in [0, 1] {
+            for (write_fails, in_flight) in [(false, false), (true, false), (false, true)] {
+                let case = format!("{used_runlists} {write_fails} {in_flight}");
+                let mock = MockPraminGuard::install();
+                let mut eng = gr0_halt_test_engine(&mock, OURS);
+                eng.used_runlists = used_runlists;
+                // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+                unsafe { nv_rs_test_gr_reset_arm(true, -115) };
+                assert!(!eng.rc_reset_stuck_gr0(false, &|inst| inst == OURS));
+                assert_eq!(eng.gr0_halt_handed_off, Some(0x1c00), "{case}");
+                mock.with(|m| {
+                    m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), 0x8000_1c01);
+                    m.plain_regs.insert(0x40_0700, 0);
+                    if write_fails {
+                        m.fail_reg_writes.push(bcast);
+                    }
+                    m.reg_writes.clear();
+                });
+                // SAFETY: as above.
+                unsafe { nv_rs_test_gr_reset_set_in_flight(in_flight) };
+                let _ = eng.deactivate();
+                let held = write_fails || in_flight;
+                assert_eq!(eng.gr0_halt_handed_off.is_some(), held, "{case}");
+                assert_eq!(mock.with(|m| m.sched_disabled & 1), u32::from(held), "{case}");
+                assert_eq!(eng.pt_quiescence_unconfirmed(), held, "{case}");
+                assert_eq!(eng.gpu_id, if held { 0x100 } else { 0 }, "{case}");
+                let resumed = |m: &MockPramin| m.reg_writes.contains(&(bcast, 0x4000_1c00));
+                assert_eq!(mock.with(|m| resumed(m)), !held, "{case}");
+
+                mock.with(|m| m.fail_reg_writes.clear());
+                // SAFETY: as above.
+                unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+                assert!(eng.retry_retirement(mock.pci()), "{case}");
+                assert!(mock.with(|m| resumed(m)), "{case}");
+                assert_eq!((eng.gr0_halt_handed_off, eng.gr0_resume_unfinished), (None, false), "{case}");
+                assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "{case}");
+                assert_eq!(eng.gpu_id, 0, "{case}");
+            }
         }
     }
 
