@@ -47,6 +47,19 @@ pub const fn resume_words(control: u32) -> [u32; 2] {
     [idle, idle | RUN_TRIGGER]
 }
 
+/// The word for [`resume_words`] when a halt was left behind, from what an SM reports while no one uses the
+/// GPU. A set stop trigger is of [`stop_word`], which also turned debugger mode on. Without it, an SM that is
+/// still locked down waits for the run trigger. `None` when the SM is not halted.
+pub const fn left_halted(control: u32, status: u32) -> Option<u32> {
+    if is_stopped(control) {
+        Some(control & !(STOP_TRIGGER | DEBUGGER_MODE_ON))
+    } else if status & LOCKED_DOWN != 0 {
+        Some(control)
+    } else {
+        None
+    }
+}
+
 /// Whether an SM has not halted yet. `None` when a word could not be read or the GPU names no SM.
 pub fn sm_running(mut read: impl FnMut(u32) -> Option<u32>) -> Option<bool> {
     let mut read = |reg| read(reg).filter(|&word| !is_pri_fault_word(word));

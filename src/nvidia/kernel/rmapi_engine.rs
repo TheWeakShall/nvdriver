@@ -6525,8 +6525,9 @@ impl LiveEngine {
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
         self.scrub_ce = ScrubCeState::empty();
-        // A halt of the prior activation that is not over keeps its journal bit: the first submit to
-        // runlist 0 then ends it (`gv100_release_handed_off_halt`).
+        // If a halt that was left behind can't be ended now, its journal bit makes the first submit to
+        // runlist 0 try again (`gv100_release_handed_off_halt`).
+        self.gv100_end_left_halt();
         self.scrub_ce.pending_sched_restore_mask = u32::from(self.gr0_halt_handed_off.is_some());
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
@@ -7472,6 +7473,22 @@ impl LiveEngine {
         true
     }
 
+    /// Ends a halt that the last runtime of this GPU left behind, at the start of a new one. Only the hardware
+    /// tells: this slot may have served another GPU before.
+    fn gv100_end_left_halt(&mut self) {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        self.gr0_halt_handed_off = None;
+        self.gr0_resume_unfinished = false;
+        if self.arch_mode != EngineArchMode::VoltaGv100 {
+            return;
+        }
+        if let (Some(control), Some(status)) =
+            (self.read_pri_register(halt::SM0_DBGR_CONTROL0), self.read_pri_register(halt::SM0_DBGR_STATUS0))
+        {
+            let _ = self.gv100_resume_sms(halt::left_halted(control, status));
+        }
+    }
+
     /// Resets GR0 to end a kernel of a group that is off for good but did not leave the engine, only once
     /// [`Self::gv100_halt_gr0`] has confirmed the halt: a reset while SMs still store to mapped memory can
     /// lose the GPU (#2107). Returns whether GR0 is clear.
@@ -8006,6 +8023,11 @@ impl LiveEngine {
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
         if self.active && !self.pci.is_null() {
+            // The SMs run again, or GR0 never gets idle. The record is of this GPU and ends with its
+            // runtime: if a write fails here, the next activation asks the hardware.
+            let _ = self.gv100_release_handed_off_halt();
+            self.gr0_halt_handed_off = None;
+            self.gr0_resume_unfinished = false;
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
@@ -12631,14 +12653,10 @@ impl LiveEnginePool {
     /// recovery on `gpu_id` so HBM pause release never clears bits owned by CE/RC recovery.
     #[cfg(not(nv_rs_edu_guest))]
     pub fn other_sched_held_mask(&self, gpu_id: u32) -> u32 {
-        // A halt that is not over outlives `deactivate`: the next runtime ends it before it schedules.
-        let halt_on_record =
-            self.engines.iter().any(|e| e.gpu_id == gpu_id && e.gr0_halt_handed_off.is_some());
         let Some(eng) = self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id) else {
-            return u32::from(halt_on_record);
+            return 0;
         };
-        let mut mask = u32::from(halt_on_record)
-            | eng.scrub_ce.pending_sched_restore_mask
+        let mut mask = eng.scrub_ce.pending_sched_restore_mask
             | eng.ce_topo_async_sched_restore_mask
             | eng.ce_topo_unexposed_async_mask;
         if eng.ce_topo_hw_dirty {
@@ -27915,18 +27933,27 @@ mod tests {
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
     }
 
-    /// HBM does not schedule runlist 0 while a halt is on record, also after the engine went inactive.
+    /// The SMs run again when the engine goes inactive. The record goes with it also when that failed: the
+    /// next GPU in this slot has nothing to do with it.
     #[test]
-    fn hbm_sees_a_halt_on_record_of_an_inactive_engine() {
-        let mut pool = LiveEnginePool::new();
-        pool.engines[0].gpu_id = 0x100;
-        for active in [true, false] {
-            pool.engines[0].active = active;
-            pool.engines[0].gr0_halt_handed_off = Some(0x1c00);
-            assert_eq!(pool.other_sched_held_mask(0x100), 1, "{active}");
-            assert_eq!(pool.other_sched_held_mask(0x200), 0, "{active}");
-            pool.engines[0].gr0_halt_handed_off = None;
-            assert_eq!(pool.other_sched_held_mask(0x100), 0, "{active}");
+    fn deactivate_ends_a_halt_on_record() {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
+        for writes_fail in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut eng = gr0_halt_test_engine(&mock, 0x1_7c4a_8000);
+            eng.gr0_halt_handed_off = Some(0x1c00);
+            eng.gr0_resume_unfinished = true;
+            mock.with(|m| {
+                m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), 0x8000_1c01);
+                if writes_fail {
+                    m.fail_reg_writes.push(bcast);
+                }
+                m.reg_writes.clear();
+            });
+            let _ = eng.deactivate();
+            assert_eq!((eng.gr0_halt_handed_off, eng.gr0_resume_unfinished), (None, false));
+            assert_eq!(mock.with(|m| m.reg_writes.contains(&(bcast, 0x4000_1c00))), !writes_fail);
         }
     }
 
@@ -27974,34 +28001,53 @@ mod tests {
         assert!(mock.with(|m| m.reg_writes.contains(&(bcast, 0x4000_1c00))));
     }
 
-    /// A halt that outlives `deactivate` is ended by the first submit to runlist 0 of the next activation.
+    /// An activation ends a halt that the hardware shows, and only that: a stale record is dropped. If the
+    /// write fails, the first submit to runlist 0 ends it.
     #[test]
-    fn a_halt_on_record_is_ended_after_the_next_activation() {
+    fn activation_ends_a_halt_that_was_left_behind() {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         use nv_rs_core::rmapi::channel::Engine;
         const GPU: u32 = 0x0b00;
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        let mock = MockPraminGuard::install();
-        mock.with(|m| m.fecs_golden_ok = true);
-        let mut eng = LiveEngine::new();
-        eng.gr0_halt_handed_off = Some(0x1c00);
-        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-        let plan = test_gv100_bar2_plan();
-        let node = crate::rmapi_node::test_rmapi_node();
-        // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
-        let table = unsafe { &(*node.node).classes.channels };
-        assert_eq!(
-            eng.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
-            Ok(())
-        );
-        mock.with(|m| {
-            m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), 0x8000_1c01);
-            m.reg_writes.clear();
-        });
-        assert_eq!(eng.runlist_submit(GPU, 0), status::OK);
-        assert_eq!(eng.gr0_halt_handed_off, None);
-        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
-        assert!(mock.with(|m| m.reg_writes.contains(&(u64::from(halt::SMS_DBGR_CONTROL0), 0x4000_1c00))));
+        let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
+        // `DBGR_CONTROL0` and `DBGR_STATUS0`, and whether a halt is to be ended
+        for (control, sm_status, halted) in
+            [(0x1c00, 0x01, false), (0x8000_1c01, 0x11, true), (0x1c00, 0x11, true)]
+        {
+            for writes_fail in [false, true] {
+                let case = format!("{control:x} {sm_status:x} {writes_fail}");
+                let mock = MockPraminGuard::install();
+                mock.with(|m| {
+                    m.fecs_golden_ok = true;
+                    m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), control);
+                    m.plain_regs.insert(u64::from(halt::SM0_DBGR_STATUS0), sm_status);
+                    if writes_fail {
+                        m.fail_reg_writes.push(bcast);
+                    }
+                });
+                let resumed = || mock.with(|m| m.reg_writes.contains(&(bcast, 0x4000_1c00)));
+                let mut eng = LiveEngine::new();
+                eng.gr0_halt_handed_off = Some(0x77);
+                let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+                let plan = test_gv100_bar2_plan();
+                let node = crate::rmapi_node::test_rmapi_node();
+                // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+                let table = unsafe { &(*node.node).classes.channels };
+                assert_eq!(
+                    eng.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                    Ok(())
+                );
+                let left = halted && writes_fail;
+                assert_eq!(eng.gr0_halt_handed_off, left.then_some(0x1c00), "{case}");
+                assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, u32::from(left), "{case}");
+                assert_eq!(resumed(), halted && !writes_fail, "{case}");
+                mock.with(|m| m.fail_reg_writes.clear());
+                assert_eq!(eng.runlist_submit(GPU, 0), status::OK);
+                assert_eq!(eng.gr0_halt_handed_off, None, "{case}");
+                assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0, "{case}");
+                assert_eq!(resumed(), halted, "{case}");
+            }
+        }
     }
 
     /// A reset still in flight when RC returns owns the halt. If it then fails, the SMs run again before
