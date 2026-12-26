@@ -1893,7 +1893,8 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
-            || (runlist == 0 && is_gr_reset_in_flight(self.engine.pci))
+            || (runlist == 0
+                && (is_gr_reset_in_flight(self.engine.pci) || self.engine.gr0_halt_handed_off.is_some()))
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
@@ -7439,7 +7440,8 @@ impl LiveEngine {
     /// scheduled again. A reset that failed before its pulse leaves the stop trigger set, and then no
     /// kernel would run. Nothing to do while that reset is in flight, or once it has cleared the trigger.
     /// A resume that failed half-way is written again in full.
-    /// Returns false, and runlist 0 must stay paused, when the trigger could not be read.
+    /// Returns false, and runlist 0 must stay paused, while the halt is on record: the reset is in flight, the
+    /// trigger could not be read, or a write failed.
     #[must_use]
     fn gv100_release_handed_off_halt(&mut self) -> bool {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
@@ -7447,7 +7449,7 @@ impl LiveEngine {
             return true;
         };
         if is_gr_reset_in_flight(self.pci) {
-            return true;
+            return false;
         }
         let Some(control) = self.read_pri_register(halt::SM0_DBGR_CONTROL0) else {
             return false;
@@ -7497,7 +7499,9 @@ impl LiveEngine {
         } else {
             nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(runlist)
         };
-        let cleared = {
+        // It cancels and clears pending faults of every program, also when GR0 is not reset after it. A
+        // teardown (`only_halted`) has no fault to clear, so it must not take one from another program.
+        let cleared = only_halted || {
             let mut io = self.scrub_ce_io(None);
             nv_rs_core::gpu::gv100_ce_scrub::reset_ce_and_clear_faults(
                 &mut io, runlist, pmc_mask, 50_000,
@@ -27816,6 +27820,77 @@ mod tests {
             });
             assert_eq!((&writes[..2], resets), (&halt_writes[..], 1));
         }
+    }
+
+    fn gr0_halt_test_engine(mock: &MockPraminGuard, current: u64) -> LiveEngine {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        mock.with(|m| {
+            for (reg, value) in [
+                (0x40_9b00, 0x8000_0000 | (current >> 12) as u32),
+                (0x40_0700, 0x0124_2081),
+                (0x2640, 0x9000_d000),
+                (TSG_PREEMPT_REG, 0),
+                (0x2284, 0),
+                (u64::from(halt::FECS_FS), 1),
+                (u64::from(halt::GPC0_FS_GPC), 1),
+                (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c00),
+                (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
+                (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, 0x11),
+            ] {
+                m.plain_regs.insert(reg, value);
+            }
+        });
+        eng
+    }
+
+    /// The teardown of a group that is not on GR0 resets nothing, and leaves the pending faults of the
+    /// program that is there: no global cancel, no write to a fault latch.
+    #[test]
+    fn a_teardown_without_a_gr0_reset_keeps_the_faults_of_others() {
+        const OURS: u64 = 0x1_7c4a_8000;
+        let mock = MockPraminGuard::install();
+        let mut eng = gr0_halt_test_engine(&mock, 0x1_7c40_0000);
+        mock.with(|m| {
+            m.plain_regs.insert(0x100, 0x200);
+            m.plain_regs.insert(0x2100, 1 << 28);
+            m.plain_regs.insert(0x10_0e60, 0x8000_0001);
+            m.reg_writes.clear();
+        });
+        let _ = eng.rc_reset_stuck_gr0(false, &|inst| inst == OURS);
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(!writes.is_empty() && writes.iter().all(|&(reg, _)| reg == SCHED_DISABLE_REG), "{writes:x?}");
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+    }
+
+    /// A second recovery does not schedule runlist 0 while the halt of the first one is still on record.
+    #[test]
+    fn a_second_recovery_keeps_runlist_0_paused_while_a_halt_is_on_record() {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        const INST: u64 = 0x1_7c4a_8000;
+        let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
+        let mock = MockPraminGuard::install();
+        let mut eng = gr0_halt_test_engine(&mock, 0x1_7c40_0000);
+        eng.gr0_halt_handed_off = Some(0x1c00);
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), 0x8000_1c01);
+            m.fail_reg_writes.push(bcast);
+            m.reg_writes.clear();
+        });
+        let sched_enables = |m: &MockPramin| {
+            m.reg_writes.iter().filter(|&&(reg, word)| reg == SCHED_DISABLE_REG && word & 1 == 0).count()
+        };
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|inst| inst == INST));
+        assert_eq!(mock.with(|m| (sched_enables(m), m.sched_disabled & 1)), (0, 1));
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        mock.with(|m| m.fail_reg_writes.clear());
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| (sched_enables(m), m.sched_disabled & 1)), (1, 0));
+        assert_eq!(eng.gr0_halt_handed_off, None);
     }
 
     /// A reset still in flight when RC returns owns the halt. If it then fails, the SMs run again before
