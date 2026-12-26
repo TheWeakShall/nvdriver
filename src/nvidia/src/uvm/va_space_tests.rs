@@ -574,9 +574,11 @@ impl Backend for Mock {
     }
     fn stop_channel_for_teardown(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         immediate: bool,
     ) -> Result<ChannelStop, Unavailable> {
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
         self.teardown_stops.push(channel);
         self.stop_channel(channel, immediate)
     }

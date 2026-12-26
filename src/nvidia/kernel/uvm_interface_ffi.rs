@@ -3023,7 +3023,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     // (nv_gpu_ops.c:10960). nvUvmInterfaceStopChannel returns void.
                     #[cfg(not(nv_rs_edu_guest))]
                     let _ = 
-                        crate::rmapi_node::stop_channel_context(client, handle, immediate, false);
+                        crate::rmapi_node::stop_channel_context(client, handle, immediate, None);
                     #[cfg(nv_rs_edu_guest)]
                     let _ = (client, handle);
                 }
