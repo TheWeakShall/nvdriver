@@ -1893,8 +1893,10 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
-            || (runlist == 0
-                && (is_gr_reset_in_flight(self.engine.pci) || self.engine.gr0_halt_handed_off.is_some()))
+            || (runlist == 0 && is_gr_reset_in_flight(self.engine.pci))
+    }
+    fn hold_sched_restore(&self, runlist: u32) -> bool {
+        runlist == 0 && self.engine.gr0_halt_handed_off.is_some()
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
@@ -6261,11 +6263,11 @@ impl LiveEngine {
     }
 
     /// Whether re-enabling `runlist` belongs to another owner right now: HBM's pause holds it,
-    /// or (runlist 0) a GR0 reset is in flight. The journaled restore then waits for that owner
+    /// or (runlist 0) a GR0 reset is in flight or a halt of the SMs is not over. The journaled restore then waits for that owner
     /// (`defer_sched_enable` in the scrub hooks) instead of failing.
     fn sched_enable_handed_off(&self, runlist: u32) -> bool {
         (self.hbm_sched_held() >> (runlist & 31)) & 1 != 0
-            || (runlist == 0 && is_gr_reset_in_flight(self.pci))
+            || (runlist == 0 && (is_gr_reset_in_flight(self.pci) || self.gr0_halt_handed_off.is_some()))
     }
 
     /// Waits until `group` is off the GPU ([`nv_rs_core::fifo::preempt::gv100_group_on_gpu`]):
@@ -14981,6 +14983,13 @@ mod tests {
             // SAFETY: as in `new`.
             unsafe { fixture_clock_stop_host_time(false) };
         }
+    }
+
+    // Hooks of `tests/kernel-unit/ffi.c`, one state per test thread.
+    unsafe extern "C" {
+        fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        fn nv_rs_test_gr_reset_calls() -> u32;
     }
 
     #[unsafe(no_mangle)]
@@ -27753,23 +27762,21 @@ mod tests {
     }
 
     /// A GR0 reset after a preempt timeout first preempts the runlist and halts the SMs. The reset of a
-    /// group whose memory is still mapped does not happen when an SM runs on.
+    /// group whose memory is still mapped does not happen when an SM runs on or a PBDMA keeps its channel.
     #[test]
     fn gr0_is_halted_before_its_reset() {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         use nv_rs_core::rmapi::channel::Engine;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
         const INST: u64 = 0x1_7c4a_8000;
         const CONTROL: u32 = 0x1c01;
         let ours = |inst: u64| inst == INST;
         let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
         let halt_writes = [(RUNLIST_PREEMPT_REG, 1), (bcast, 0x8000_1c01)];
         let resume_writes = [(bcast, 0x1c01), (bcast, 0x4000_1c01)];
-        // SM status, result of the reset request
-        for (sm_status, reset_rc) in [(0x11, 0), (0x11, -19), (0x01, 0)] {
+        // SM status, PBDMA status (a channel stays loaded: 0x3000), result of the reset request
+        for (sm_status, pbdma_status, reset_rc) in
+            [(0x11, 0, 0), (0x11, 0, -19), (0x01, 0, 0), (0x11, 0x3000, 0)]
+        {
             let mock = MockPraminGuard::install();
             let mut eng = LiveEngine::new();
             eng.active = true;
@@ -27788,11 +27795,13 @@ mod tests {
                     (u64::from(halt::SM0_DBGR_CONTROL0), CONTROL),
                     (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
                     (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, sm_status),
+                    (u64::from(halt::PBDMA_MAP), 1),
+                    (u64::from(halt::PBDMA_STATUS), pbdma_status),
                 ] {
                     m.plain_regs.insert(reg, value);
                 }
             });
-            let halted = sm_status & 0x10 != 0;
+            let halted = sm_status & 0x10 != 0 && pbdma_status == 0;
             let mut run = |reset: &mut dyn FnMut(&mut LiveEngine)| {
                 // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
                 unsafe { nv_rs_test_gr_reset_arm(true, reset_rc) };
@@ -27814,7 +27823,7 @@ mod tests {
             let resumed: &[(u64, u32)] = if halted && reset_rc == 0 { &[] } else { &resume_writes };
             assert_eq!(writes[2..], *resumed);
 
-            // RM's channel free resets GR0 as before when an SM does not halt.
+            // RM's channel free resets GR0 as before when that is not confirmed.
             let (writes, resets) = run(&mut |eng| {
                 eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &ours);
             });
@@ -27898,10 +27907,6 @@ mod tests {
     #[test]
     fn a_halt_left_to_a_late_gr0_reset_is_released_before_scheduling() {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-        }
         const INST: u64 = 0x1_7c4a_8000;
         let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
         for (control_after, expected) in
@@ -27994,11 +27999,6 @@ mod tests {
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
 
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
@@ -28906,12 +28906,101 @@ mod tests {
         }
     }
 
+    /// Groups 0x100 and 0x200 of client 1 on GR0, each with one running channel (0x101 and 0x201).
+    fn two_running_groups(
+        pool: &mut LiveEnginePool,
+        table: &mut nv_rs_core::rmapi::channel::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>,
+        gpu: u32,
+    ) {
+        use nv_rs_core::rmapi::channel as ch;
+            let next = Cell::new(0xcaf0_0000);
+            let internal = |_: u32, _: u32| {
+                next.set(next.get() + 1);
+                Some(next.get())
+            };
+            for (id, group) in [(0, 0x100u32), (1, 0x200)] {
+                let mut params = [0u8; ch::GROUP_PARAMS];
+                params[12] = 1; // NV2080_ENGINE_TYPE_GR0
+                let request = ch::GroupRequest {
+                    client: 1,
+                    handle: group,
+                    gpu,
+                    va_mode: 0,
+                    params: &params,
+                    internal: &internal,
+                };
+                assert_eq!(table.group_alloc(pool, &RcResolver, &request), status::OK);
+                let mut params = [0u8; ch::CHANNEL_PARAMS];
+                params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
+                params[0x20] = 9;
+                params[0x40..0x48].copy_from_slice(&u64::from(group * 8).to_le_bytes());
+                let mut request = ch::ChannelRequest {
+                    class: ch::CLASS_CHANNEL,
+                    client: 1,
+                    handle: group + 1,
+                    parent: group,
+                    parent_is_group: true,
+                    va_mode: 0,
+                    gpu,
+                    admin: false,
+                    allow_sysmem_userd: false,
+                    owner: ch::IsolationId(1),
+                    userd_owner: ch::UserdFileOwner(1),
+                    params: &mut params,
+                    internal: &internal,
+                };
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                assert_eq!(
+                    table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut request),
+                    status::OK
+                );
+                assert!(table.set_context_bound(1, group + 1, true));
+                assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
+                assert_eq!(table.group(1, group).unwrap().id, id);
+            }
+    }
+
+    /// Only a GV100 can halt and reset GR0 for a stuck group. On another GPU the group stays as it is.
+    #[test]
+    fn a_stuck_group_is_turned_off_only_on_a_gv100() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for arch in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp102)] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            two_running_groups(pool, table, GPU);
+            pool.by_gpu_mut(GPU).unwrap().arch_mode = arch;
+            mock.with(|m| m.reg_writes.clear());
+            // SAFETY: as above; the borrows of the node and the pool are not used until it returns.
+            unsafe { crate::rmapi_node::recover_stuck_group(1, 0x101) };
+            // SAFETY: as above.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &(*node.node).classes.channels)
+            };
+            let volta = arch == EngineArchMode::VoltaGv100;
+            assert_eq!(table.channel(1, 0x101).unwrap().enabled, !volta, "{arch:?}");
+            assert!(table.channel(1, 0x201).unwrap().enabled, "{arch:?}");
+            assert_eq!(mock.with(|m| m.reg_writes.is_empty()), !volta, "{arch:?}");
+            pool.clear_test_engine();
+        }
+    }
+
     /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt
     /// recorded the FECS context: channel 0x101 of group A, which is healthy unless the graphics
     /// engine stays in a switch that waits for A.
     #[test]
     fn ctxsw_timeout_recovery_tears_down_only_a_group_that_graphics_is_stuck_on() {
-        use nv_rs_core::rmapi::channel as ch;
         const GPU: u32 = 0x0b00;
         const GR: u64 = 0x2640;
         const CE: u64 = 0x2640 + 8 * 5;
@@ -28935,9 +29024,6 @@ mod tests {
             ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
             ("graphics stuck loading A", &[], LOAD_A, 0, true),
         ];
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-        }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (case, first, later, copy, torn_down) in cases {
             let mock = MockPraminGuard::install();
@@ -28953,51 +29039,7 @@ mod tests {
                 pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
                 Ok(())
             );
-            let next = Cell::new(0xcaf0_0000);
-            let internal = |_: u32, _: u32| {
-                next.set(next.get() + 1);
-                Some(next.get())
-            };
-            for (id, group) in [(0, 0x100u32), (1, 0x200)] {
-                let mut params = [0u8; ch::GROUP_PARAMS];
-                params[12] = 1; // NV2080_ENGINE_TYPE_GR0
-                let request = ch::GroupRequest {
-                    client: 1,
-                    handle: group,
-                    gpu: GPU,
-                    va_mode: 0,
-                    params: &params,
-                    internal: &internal,
-                };
-                assert_eq!(table.group_alloc(pool, &RcResolver, &request), status::OK);
-                let mut params = [0u8; ch::CHANNEL_PARAMS];
-                params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
-                params[0x20] = 9;
-                params[0x40..0x48].copy_from_slice(&u64::from(group * 8).to_le_bytes());
-                let mut request = ch::ChannelRequest {
-                    class: ch::CLASS_CHANNEL,
-                    client: 1,
-                    handle: group + 1,
-                    parent: group,
-                    parent_is_group: true,
-                    va_mode: 0,
-                    gpu: GPU,
-                    admin: false,
-                    allow_sysmem_userd: false,
-                    owner: ch::IsolationId(1),
-                    userd_owner: ch::UserdFileOwner(1),
-                    params: &mut params,
-                    internal: &internal,
-                };
-                let mut os = nv_rs_core::rmapi::memory::NoOs;
-                assert_eq!(
-                    table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut request),
-                    status::OK
-                );
-                assert!(table.set_context_bound(1, group + 1, true));
-                assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
-                assert_eq!(table.group(1, group).unwrap().id, id);
-            }
+            two_running_groups(pool, table, GPU);
             let inst = table.channel(1, 0x101).unwrap().instance.address;
             let runtime_gen = pool.by_gpu(GPU).unwrap().runtime_gen;
             mock.with(|m| {

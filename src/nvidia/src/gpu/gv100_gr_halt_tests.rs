@@ -69,6 +69,21 @@ fn only_the_pbdmas_of_the_runlist_count() {
     }
     regs.remove(&PBDMA_STATUS);
     assert_eq!(pbdma_loaded(0, |reg| regs.get(&reg).copied()), None);
+    // A fault word is no answer, also where its bits would say "not of this runlist" or "not loaded".
+    regs.insert(PBDMA_STATUS, 0);
+    assert_eq!(pbdma_loaded(0, |reg| regs.get(&reg).copied()), Some(false));
+    for reg in [PBDMA_MAP, PBDMA_STATUS] {
+        for word in [0xbadf_1100, 0xbad0_0100, u32::MAX] {
+            let read = |at| {
+                if at == reg {
+                    Some(word)
+                } else {
+                    regs.get(&at).copied()
+                }
+            };
+            assert_eq!(pbdma_loaded(0, read), None, "{reg:#x} {word:#x}");
+        }
+    }
 }
 
 #[test]

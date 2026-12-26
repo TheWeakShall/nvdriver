@@ -69,6 +69,7 @@ pub fn sm_running(mut read: impl FnMut(u32) -> Option<u32>) -> Option<bool> {
 
 /// Whether a PBDMA that serves `runlist` has a channel loaded, or is loading or saving one.
 pub fn pbdma_loaded(runlist: u32, mut read: impl FnMut(u32) -> Option<u32>) -> Option<bool> {
+    let mut read = |reg| read(reg).filter(|&word| !is_pri_fault_word(word));
     let bit = 1u32.checked_shl(runlist)?;
     for pbdma in 0..PBDMAS {
         if read(PBDMA_MAP + 4 * pbdma)? & bit != 0

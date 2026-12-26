@@ -3672,7 +3672,7 @@ pub(crate) unsafe fn stop_channel_context(
 /// reset, and the unmap and RC end the kernel as before (stock divergence SD-258).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn recover_stuck_group(client: u32, handle: u32) {
+pub(crate) unsafe fn recover_stuck_group(client: u32, handle: u32) {
     // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
     // The IRQ handle is quiesced before the engine is borrowed and rearmed after its last use.
     unsafe {
@@ -3681,6 +3681,13 @@ unsafe fn recover_stuck_group(client: u32, handle: u32) {
         let Some(info) = channels.channel_info(client, handle).filter(|info| info.runlist == 0) else {
             return;
         };
+        // Only a GV100 can halt and reset GR0 here; on another GPU nothing is touched.
+        let halts_gr0 = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .is_some_and(|eng| eng.active && eng.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100);
+        if !halts_gr0 {
+            return;
+        }
         let irq = crate::rmapi_engine::lookup_live_irq_handle(info.gpu);
         if !irq.is_null() && crate::rmapi_engine::quiesce_irq_handle(irq) != 0 {
             return;
