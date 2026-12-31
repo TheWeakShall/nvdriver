@@ -3143,6 +3143,16 @@ Existing entries keep their original numbers.
 - **Status**: Open. Handler and helpers are unwired in production; `gp100_cilp` defaults off and its parameter and
   production opt-in wiring are deferred.
 
+### SD-2960: a GV100 kernel that outlives its program is ended by a GR0 reset, not by a compute preempt
+
+- **Stock**: stock runs CUDA on a V100 with compute-instruction-level preemption (CILP): the group preempt of UVM's channel stop saves the kernel in the middle of an instruction stream and completes, and UVM then unmaps. Observed on 575.57.08 (`docs/FIELD-REPORT-v100-sxm2-stock-baseline.md`: preemption of 59 of 59 kernels, and no Xid after a SIGKILL [O]). Unverified on 580.178.04.
+- **nvdriver**: without CILP a running kernel does not leave GR0 in 100 ms (TIMEOUT 0x65). When all channels of the GPU VA space stop for good, `recover_stuck_group` checks that the channel runs in the RM VA space of that GPU VA space, turns the group off, preempts runlist 0, raises the stop trigger of all SMs, and resets GR0 once every SM reports `LOCKED_DOWN`, no PBDMA of the runlist has a context loaded and GR0 still has a context of the group. Without that confirmation there is no reset, and UVM unmaps under the running kernel as before. A reset that is still running when the runtime thread's two waits of 5 s end (`nv_rs_runtime_request_gr_reset` in `kernel-open/nvidia/gpu_owner.c`, -EINPROGRESS; or -EBUSY for a reset already under way) leaves the stop reported as done, so UVM unmaps before the reset ends. The SMs are halted by then, and the halt stays recorded (`gr0_halt_handed_off`) with runlist 0 paused, until the reset ends and the halt is released. The recovery of a channel halts the SMs too, but resets GR0 also when they do not halt (with an MMU fault pending they never do); while a PBDMA has a context loaded it resets GR0 only if no other group is on the runlist.
+- **Why**: the kernel must be gone before its memory is unmapped, or it faults (Xid 31, #2143), and the GR0 reset that followed took down another program whose context a PBDMA had already loaded (Xid 32). A reset with SMs still storing to memory lost the GPU (#2107). The registers and the order are nvgpu's (`gv11b_gr_suspend_all_sms`, `gv11b_fifo_teardown_ch_tsg`).
+- **Stock's likely reason**: Guess: with CILP a preempt always completes, so stock needs a reset only for a hung engine.
+- **Suspect it when**: a program on a GV100 fails with 719 at the moment another one is killed, or GR0 is lost after a kill.
+- **Code**: `src/nvidia/kernel/rmapi_node.rs` (`recover_stuck_group`, `stop_uvm_channel`), `src/nvidia/kernel/rmapi_engine.rs` (`gv100_halt_gr0`), `src/nvidia/src/gpu/gv100_gr_halt.rs`.
+- **Status**: Open; CILP (#2373) removes the need.
+
 ## Timer
 
 ### SD-5220: Non-GPL adapter fallbacks for pre-6.9 primary-GPU detection, jiffy-backed nano timers, and coarse monotonic clock
